@@ -3,10 +3,10 @@
 cn-base|alpine
 #
 ### cn-infra - 基础中间件与存储
-#cn-infra|nginx:stable-alpine
-#cn-infra|postgres:16.14-alpine
+cn-infra|nginx:stable-alpine
+cn-infra|postgres:16.14-alpine
 #cn-infra|mysql
-#cn-infra|redis:7-alpine
+cn-infra|redis:7-alpine
 #cn-infra|rustfs/rustfs
 #cn-infra|gitea/gitea:1.27
 #cn-infra|gitea/runner:3
