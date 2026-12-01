@@ -8,7 +8,7 @@ Mirror container images from Docker Hub / GCR / GHCR / Quay.io into Aliyun ACR, 
 
 ## Project Overview
 
-`images.txt` is the only user-facing config. Each push to `master` triggers a GitHub Actions workflow that uses `skopeo` to copy every listed image into your ACR instance. Digest comparison makes the run idempotent — unchanged images are skipped.
+`images.txt` is the only user-facing config. Each push to `master` triggers a GitHub Actions workflow that uses `skopeo` to copy every listed image into your ACR instance. Digest comparison makes the run idempotent — unchanged images are skipped. A failing image does not stop the rest: the run syncs everything it can, then exits non-zero with a failure summary. In CI, a per-image result table (✓ synced / ○ skipped / ✗ failed) is written to the workflow run's summary page.
 
 ## Problem Statement
 
@@ -26,7 +26,7 @@ CI/CD pipelines depend on `ghcr.io/*` and `quay.io/*` images. When those become 
 `skopeo` is a small CLI (~50 MB), has no daemon, and speaks every registry protocol. It's the ideal tool for CI/CD image mirroring.
 
 **Why digest-based sync.**
-Each image carries an immutable digest (SHA256). Comparing source and destination digests tells you whether the image has actually changed. The sync is idempotent and never wastes bandwidth.
+Each image carries an immutable digest (SHA256). Comparing source and destination digests tells you whether the image has actually changed. The sync is idempotent and never wastes bandwidth. Images synced via the amd64 fallback (see [Troubleshooting](#troubleshooting)) are skipped too: when the top-level digests differ, the script also compares the source's amd64 sub-manifest digest against the destination. Only if skopeo converted the manifest media type during copy do both comparisons miss and the image get re-copied — skopeo dedupes unchanged blobs, so only the manifest is re-uploaded.
 
 **Why `skopeo login` for credentials.**
 Both ACR (target) and Docker Hub (optional source) credentials are injected by the workflow via `skopeo login`, which writes to the default authfile (`~/.config/containers/auth.json`). The `sync.sh` script itself is auth-agnostic — it just calls `skopeo copy` and lets skopeo pick up credentials automatically.
@@ -92,16 +92,16 @@ One entry per line, pipe-delimited. Every entry must have a non-empty namespace 
 <namespace>|<source_image>
 ```
 
-- `<namespace>` — a non-empty string that maps to a subdirectory in your target registry. ACR personal edition supports a **hard limit of 3 namespaces** per instance. This limit is checked by `bash sync.sh validate` before every sync.
+- `<namespace>` — a non-empty string that maps to a subdirectory in your target registry. ACR personal edition supports a **hard limit of 3 namespaces** per instance. `bash sync.sh validate` reports the namespace count but does not enforce this service-side limit — pushing into a 4th namespace fails at sync time.
 - `<source_image>` — a Docker reference like `nginx`, `apache/kafka`, `quay.io/jetstack/cert-manager`, or `gcr.io/k8s-minikube/kicbase:v0.0.50`. The destination image name is derived from the basename: `quay.io/jetstack/cert-manager` → `<registry>/<namespace>/cert-manager`.
 
 Rules:
 
 - `#` starts a comment — whole-line or inline after `|`. `sync.sh` strips inline comments via `awk` before parsing.
-- Blank lines and lines with fewer than 2 pipe-separated fields are silently ignored.
+- Blank lines are ignored. The sync parser silently drops lines with fewer than 2 pipe-separated fields, but `validate` flags a missing `|` as an error — in CI a malformed line fails before any sync.
 - Whitespace around the pipe is trimmed automatically.
 - Duplicate entries are rejected by `bash sync.sh validate` (exits non-zero, workflow fails).
-- Namespaces exceeding 3 are rejected by `bash sync.sh validate`.
+- Destination collisions are rejected by `bash sync.sh validate`: two sources under the same namespace with the same basename (e.g. `nginx` and `quay.io/foo/nginx`) would map to the same destination and overwrite each other.
 
 ## Environment Variables
 
@@ -132,13 +132,16 @@ bash sync.sh validate
 
 ## Validate Subcommand
 
-`bash sync.sh validate` runs an offline check of `images.txt`. It does **not** call the network or `skopeo`. It checks:
+`bash sync.sh validate [file]` runs an offline check of `images.txt` (or an alternate manifest file). It does **not** call the network or `skopeo`. It checks:
 
 - Missing `|` delimiter
 - Empty namespace or source
 - Duplicate entries
+- Destination collisions (same namespace + same source basename)
 
-The workflow runs `bash sync.sh validate` as the first step. Any validation error fails the workflow before any network call is made.
+On success it prints the entry count and namespace count. It does **not** enforce ACR's 3-namespace limit — that is a service-side limit which fails at push time.
+
+The workflow runs `bash sync.sh validate` after checkout / dependency install / shellcheck and before any login or copy. Any validation error fails the workflow before an image is touched. `bash sync.sh help` prints usage.
 
 ## GitHub Actions Free Tier
 
@@ -186,7 +189,7 @@ Docker Hub [rate limits](https://docs.docker.com/docker-hub/download-rate-limit/
 
 | User type | Pulls / 6h |
 |---|---|
-| Anonymous (per IP) | 100 |
+| Anonymous (per IPv4 address / IPv6 /64 subnet) | 100 |
 | Personal (authenticated) | 200 |
 | Team / Pro / Business | Unlimited |
 
@@ -204,13 +207,13 @@ You hit the anonymous rate limit. Configure `DOCKERHUB_USERNAME` and `DOCKERHUB_
 The source tag doesn't exist or is unreachable. Check the exact reference in your browser first.
 
 **`denied: unknown manifest class for application/vnd.oci.empty.v1+json` when copying a multi-arch image.**
-Some source images (e.g. `gitea/gitea`) have manifest lists that include empty placeholder manifests. ACR personal edition rejects the `application/vnd.oci.empty.v1+json` media type. This repo uses `skopeo copy -a` (equivalent to `--all`) which copies the full multi-arch manifest list, so these images will fail. Workarounds:
+Some source images (e.g. `gitea/gitea`) have manifest lists that include empty placeholder manifests. ACR personal edition rejects the `application/vnd.oci.empty.v1+json` media type. `sync.sh` first tries `skopeo copy -a` (full multi-arch); when that fails it **automatically falls back** to `skopeo copy --override-arch amd64 --override-os linux`, producing a single-arch amd64 image at the same tag. Consequences:
 
-1. Remove the problematic image from `images.txt` and sync it manually.
-2. Upgrade to skopeo 1.13+ (build from source or install manually) to enable `--multi-arch=linux/amd64,linux/arm64` for platform-specific copying.
+- The destination loses non-amd64 platforms (no arm64). If you need selected platforms instead, the workflow's `ubuntu-latest` runner ships skopeo ≥ 1.13, which supports `--multi-arch=linux/amd64,linux/arm64`.
+- Unchanged fallback images are still skipped: when the top-level digests differ, the script compares the source's amd64 sub-manifest digest against the destination. If skopeo converted the manifest media type during copy, both comparisons miss and the manifest is re-uploaded (blobs are deduped, so no wasted bandwidth).
 
-**Namespace limit reached (validate error).**
-The manifest uses more than 3 distinct namespaces. Consolidate images under fewer namespaces, or upgrade to ACR Enterprise.
+**Namespace limit reached (push error, not a validate error).**
+ACR personal edition allows at most 3 namespaces. `validate` only reports the count; pushing into a 4th namespace fails during sync. Consolidate images under fewer namespaces, or upgrade to ACR Enterprise.
 
 **Duplicate entry error (validate error).**
 Two lines in `images.txt` resolve to the same `namespace|source`. Remove the duplicate.

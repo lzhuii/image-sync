@@ -74,6 +74,16 @@ validate_manifest() {
                 seen[key] = 1
                 namespaces[$1] = 1
                 count++
+                # 目标名取源镜像 basename，同命名空间下不同源可能撞名
+                name = $2
+                sub(/.*\//, "", name)
+                destkey = $1 "/" name
+                if (destkey in destseen) {
+                    printf "错误：行 %d 目标冲突：%s 与 %s 都映射到 %s\n", NR, destseen[destkey], $2, destkey > "/dev/stderr"
+                    errors++
+                } else {
+                    destseen[destkey] = $2
+                }
             }
         }
         END {
@@ -88,38 +98,70 @@ validate_manifest() {
     ' "$input"
 }
 
+# 将一行结果写入 GitHub Actions 摘要（仅在设置了 GITHUB_STEP_SUMMARY 时生效）
+summary_row() {
+	[ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+	# 单引号内的反引号是 Markdown 代码标记，不是命令替换
+	# shellcheck disable=SC2016
+	printf '| %s | `%s` | `%s` |\n' "$1" "$2" "$3" >>"$GITHUB_STEP_SUMMARY"
+}
+
 sync_one() {
 	local namespace="$1" source="$2"
 	local dest="${REGISTRY}/${namespace}/${source##*/}"
-	local src_digest dest_digest
+	local src_digest dest_digest amd64_digest
 
 	src_digest=$(skopeo inspect --format '{{.Digest}}' "docker://$source") || {
-		echo "✗ 失败 $source → $dest（源端拉取失败）"
+		echo "✗ 失败 $source → ${dest}（源端拉取失败）"
+		summary_row "✗ 源端拉取失败" "$source" "$dest"
 		return 1
 	}
 
 	# 目标可能不存在（首次同步），失败不算错
 	dest_digest=$(skopeo inspect --format '{{.Digest}}' "docker://$dest" 2>/dev/null) || true
-	if [ -n "$dest_digest" ] && [ "$src_digest" = "$dest_digest" ]; then
-		echo "○ 跳过 $source → $dest（digest 一致 ${src_digest:0:19}...）"
-		return 0
+	if [ -n "$dest_digest" ]; then
+		if [ "$src_digest" = "$dest_digest" ]; then
+			echo "○ 跳过 $source → ${dest}（digest 一致 ${src_digest:0:19}...）"
+			summary_row "○ 跳过" "$source" "$dest"
+			return 0
+		fi
+		# 目标可能是 amd64 回退产生的单架构镜像：与源 manifest list 的
+		# amd64 子 manifest digest 比对，一致则同样跳过，避免每次重推
+		amd64_digest=$(skopeo inspect --override-arch amd64 --override-os linux --format '{{.Digest}}' "docker://$source" 2>/dev/null) || true
+		if [ -n "$amd64_digest" ] && [ "$amd64_digest" = "$dest_digest" ]; then
+			echo "○ 跳过 $source → ${dest}（amd64 digest 一致 ${amd64_digest:0:19}...）"
+			summary_row "○ 跳过（amd64）" "$source" "$dest"
+			return 0
+		fi
 	fi
 
 	if skopeo copy -a "docker://$source" "docker://$dest"; then
-		echo "✓ 同步 $source → $dest（多架构）"
+		echo "✓ 同步 $source → ${dest}（多架构）"
+		summary_row "✓ 多架构" "$source" "$dest"
 		return 0
 	fi
 
 	echo "！ 多架构失败，回退到 --override-arch amd64"
 	if ! skopeo copy --override-arch amd64 --override-os linux "docker://$source" "docker://$dest"; then
-		echo "✗ 失败 $source → $dest（复制失败）"
+		echo "✗ 失败 $source → ${dest}（复制失败）"
+		summary_row "✗ 复制失败" "$source" "$dest"
 		return 1
 	fi
-	echo "✓ 同步 $source → $dest（单架构 amd64）"
+	echo "✓ 同步 $source → ${dest}（单架构 amd64）"
+	summary_row "✓ 单架构 amd64" "$source" "$dest"
 }
 
 main() {
 	local failures=0 namespace source
+
+	if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+		{
+			echo "## 镜像同步结果"
+			echo ""
+			echo "| 结果 | 源镜像 | 目标镜像 |"
+			echo "|---|---|---|"
+		} >>"$GITHUB_STEP_SUMMARY"
+	fi
 
 	while IFS='|' read -r namespace source; do
 		sync_one "$namespace" "$source" || failures=$((failures + 1))
@@ -128,7 +170,14 @@ main() {
 	if [ "$failures" -gt 0 ]; then
 		echo "" >&2
 		echo "汇总：失败 $failures 个镜像" >&2
+		if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+			printf '\n**失败 %d 个镜像**\n' "$failures" >>"$GITHUB_STEP_SUMMARY"
+		fi
 		exit 1
+	fi
+
+	if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+		printf '\n全部条目处理完成，无失败。\n' >>"$GITHUB_STEP_SUMMARY"
 	fi
 }
 

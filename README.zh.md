@@ -8,7 +8,7 @@
 
 ## 项目简介
 
-`images.txt` 是唯一的用户配置。每次 push 到 `master` 分支都会触发 GitHub Actions 工作流，使用 `skopeo` 把清单里的镜像同步到你的 ACR 实例。基于 digest 比对，未变化的镜像会被跳过。
+`images.txt` 是唯一的用户配置。每次 push 到 `master` 分支都会触发 GitHub Actions 工作流，使用 `skopeo` 把清单里的镜像同步到你的 ACR 实例。基于 digest 比对，未变化的镜像会被跳过。单个镜像失败不会中断其余镜像：脚本会尽量同步所有条目，最后汇总失败数并以非零码退出。在 CI 中，每个镜像的结果表（✓ 同步 / ○ 跳过 / ✗ 失败）会写入工作流运行页的摘要。
 
 ## 解决的问题
 
@@ -26,7 +26,7 @@ CI/CD 流程通常依赖 `ghcr.io/*` 和 `quay.io/*` 的镜像。一旦无法访
 `skopeo` 是一个轻量 CLI（约 50 MB），无需守护进程，支持所有主要 registry 协议，非常适合 CI/CD 镜像同步。
 
 **为什么基于 digest 同步。**
-每个镜像都有不可变的 digest（SHA256）。比对源和目标 digest 就能判断镜像是否变化。同步是幂等的，不会浪费带宽。
+每个镜像都有不可变的 digest（SHA256）。比对源和目标 digest 就能判断镜像是否变化。同步是幂等的，不会浪费带宽。走 amd64 回退路径同步的镜像（见[故障排查](#故障排查)）同样会被跳过：顶层 digest 不一致时，脚本还会用源端 amd64 子 manifest digest 与目标比对。只有当 skopeo 在复制时转换了 manifest 媒体类型、两次比对都不命中时才会重新复制——skopeo 会对未变化的 blob 去重，实际只重传 manifest。
 
 **为什么用 `skopeo login` 处理凭据。**
 目标端 ACR 和源端 Docker Hub（可选）的凭据都由 workflow 通过 `skopeo login` 注入，写到默认 authfile（`~/.config/containers/auth.json`）。`sync.sh` 本身不感知认证，只调用 `skopeo copy`，让 skopeo 自动读取凭据。
@@ -92,16 +92,16 @@ bash sync.sh
 <namespace>|<source_image>
 ```
 
-- `<namespace>`：非空字符串，对应目标仓库的子目录。ACR 个人版**硬上限 3 个命名空间**/实例。每次同步前 `bash sync.sh validate` 会检查此限制。
+- `<namespace>`：非空字符串，对应目标仓库的子目录。ACR 个人版**硬上限 3 个命名空间**/实例。`bash sync.sh validate` 只报告命名空间数量，并不强制此限制——这是服务端限制，推送到第 4 个命名空间会在同步时失败。
 - `<source_image>`：Docker 引用格式，如 `nginx`、`apache/kafka`、`quay.io/jetstack/cert-manager`、`gcr.io/k8s-minikube/kicbase:v0.0.50`。目标镜像名取源镜像的 basename：`quay.io/jetstack/cert-manager` → `<registry>/<namespace>/cert-manager`。
 
 规则：
 
 - `#` 开头为注释，`sync.sh` 会通过 `awk` 剥离行内注释。
-- 空行和字段不足 2 个的行被静默忽略。
+- 空行忽略。同步解析器会静默丢弃字段不足 2 个的行，但 `validate` 会把缺少 `|` 判为错误——在 CI 中格式错误的行会在同步前失败。
 - 管道符周围的空白自动去除。
 - 重复条目会被 `bash sync.sh validate` 拒绝（非零退出，workflow 失败）。
-- 命名空间超过 3 个会被 `bash sync.sh validate` 拒绝。
+- 目标冲突会被 `bash sync.sh validate` 拒绝：同命名空间下两个 basename 相同的源（如 `nginx` 和 `quay.io/foo/nginx`）会映射到同一目标、互相覆盖。
 
 ## 环境变量
 
@@ -132,13 +132,16 @@ bash sync.sh validate
 
 ## validate 子命令
 
-`bash sync.sh validate` 对 `images.txt` 进行离线校验，**不联网、不调用 skopeo**。检查项：
+`bash sync.sh validate [file]` 对 `images.txt`（或指定的其他清单文件）进行离线校验，**不联网、不调用 skopeo**。检查项：
 
 - 缺少 `|` 分隔符
 - 命名空间或源镜像为空
 - 重复条目
+- 目标冲突（同命名空间 + 同源 basename）
 
-工作流会在第一步执行 `bash sync.sh validate`。任何校验错误都会在工作流做任何网络调用前让工作流失败。
+校验通过时会输出条目数和命名空间数。它**不**强制 ACR 的 3 命名空间上限——那是服务端限制，会在推送时失败。
+
+工作流在 checkout / 安装依赖 / shellcheck 之后、任何登录或复制之前执行 `bash sync.sh validate`。任何校验错误都会在触碰镜像之前让工作流失败。`bash sync.sh help` 可查看用法。
 
 ## GitHub Actions 免费额度
 
@@ -186,7 +189,7 @@ Docker Hub [速率限制](https://docs.docker.com/docker-hub/download-rate-limit
 
 | 用户类型 | 拉取次数 / 6 小时 |
 |---|---|
-| 匿名（按 IP） | 100 |
+| 匿名（按 IPv4 地址 / IPv6 /64 子网） | 100 |
 | 个人（认证） | 200 |
 | 团队 / 专业 / 商业 | 无限 |
 
@@ -204,13 +207,13 @@ Docker Hub [速率限制](https://docs.docker.com/docker-hub/download-rate-limit
 源 tag 不存在或无法访问。先用浏览器确认引用格式。
 
 **复制多架构镜像时 `denied: unknown manifest class for application/vnd.oci.empty.v1+json`。**
-部分源镜像（如 `gitea/gitea`）的 manifest list 包含空的占位 manifest。ACR 个人版拒绝 `application/vnd.oci.empty.v1+json` 媒体类型。本仓库使用 `skopeo copy -a`（等价于 `--all`），会复制完整多架构 manifest list，因此这类镜像会失败。可行方案：
+部分源镜像（如 `gitea/gitea`）的 manifest list 包含空的占位 manifest。ACR 个人版拒绝 `application/vnd.oci.empty.v1+json` 媒体类型。`sync.sh` 会先尝试 `skopeo copy -a`（完整多架构）；失败时**自动回退**到 `skopeo copy --override-arch amd64 --override-os linux`，在同一 tag 下生成单架构 amd64 镜像。影响：
 
-1. 从 `images.txt` 移除该镜像，手动同步。
-2. 升级 skopeo 到 1.13+（自行编译或手动安装），以启用 `--multi-arch=linux/amd64,linux/arm64` 按平台复制。
+- 目标端丢失非 amd64 平台（没有 arm64）。如需保留指定平台，工作流的 `ubuntu-latest` runner 自带 skopeo ≥ 1.13，支持 `--multi-arch=linux/amd64,linux/arm64`。
+- 未变化的回退镜像同样会被跳过：顶层 digest 不一致时，脚本会用源端 amd64 子 manifest digest 与目标比对。若 skopeo 在复制时转换了 manifest 媒体类型，两次比对都不命中，则只重传 manifest（blob 去重，不浪费带宽）。
 
-**命名空间超限（校验失败）。**
-清单使用了超过 3 个不同的命名空间。合并到更少的命名空间，或升级到 ACR 企业版。
+**命名空间超限（推送失败，而非校验失败）。**
+ACR 个人版最多 3 个命名空间。`validate` 只报告数量；推送到第 4 个命名空间会在同步时失败。合并到更少的命名空间，或升级到 ACR 企业版。
 
 **重复条目（校验失败）。**
 `images.txt` 中有两行指向同一个 `namespace|source`。删除重复行。
