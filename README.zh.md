@@ -1,231 +1,140 @@
 # Image Sync
 
-将 Docker Hub / GCR / GHCR / Quay.io 等仓库的镜像同步到阿里云容器镜像服务（ACR），解决大陆访问外部 registry 慢或不稳定的问题。
+[English](README.md) · **简体中文** · [同步清单](images.txt) · [工作流](.github/workflows/sync.yml)
 
-**语言：** [English](README.md) · [简体中文](README.zh.md)
+用 GitHub Actions 或本地 Bash 将项目依赖的容器镜像同步到阿里云容器镜像服务（ACR）。Skopeo 直接在镜像仓库之间复制，无需启动 Docker 守护进程。
 
----
+在 `images.txt` 中写一行：
 
-## 项目简介
-
-`images.txt` 是唯一的用户配置。每次 push 到 `master` 分支都会触发 GitHub Actions 工作流，使用 `skopeo` 把清单里的镜像同步到你的 ACR 实例。基于 digest 比对，未变化的镜像会被跳过。单个镜像失败不会中断其余镜像：脚本会尽量同步所有条目，最后汇总失败数并以非零码退出。在 CI 中，每个镜像的结果表（✓ 同步 / ○ 跳过 / ✗ 失败）会写入工作流运行页的摘要。
-
-## 解决的问题
-
-在大陆环境访问 Docker Hub / GCR / GHCR / Quay.io 常见问题：
-
-- **超时**：Kubernetes 和 Helm 拉取镜像经常超时
-- **吞吐量不稳定**：同一个镜像，今天几秒，明天几分钟
-- **区域封锁**：部分 registry 完全无法访问
-
-CI/CD 流程通常依赖 `ghcr.io/*` 和 `quay.io/*` 的镜像。一旦无法访问，整个流水线就会中断。
-
-## 设计决策
-
-**为什么用 skopeo 而不是 Docker。**
-`skopeo` 是一个轻量 CLI（约 50 MB），无需守护进程，支持所有主要 registry 协议，非常适合 CI/CD 镜像同步。
-
-**为什么基于 digest 同步。**
-每个镜像都有不可变的 digest（SHA256）。比对源和目标 digest 就能判断镜像是否变化。同步是幂等的，不会浪费带宽。走 amd64 回退路径同步的镜像（见[故障排查](#故障排查)）同样会被跳过：顶层 digest 不一致时，脚本还会用源端 amd64 子 manifest digest 与目标比对。只有当 skopeo 在复制时转换了 manifest 媒体类型、两次比对都不命中时才会重新复制——skopeo 会对未变化的 blob 去重，实际只重传 manifest。
-
-**为什么用 `skopeo login` 处理凭据。**
-目标端 ACR 和源端 Docker Hub（可选）的凭据都由 workflow 通过 `skopeo login` 注入，写到默认 authfile（`~/.config/containers/auth.json`）。`sync.sh` 本身不感知认证，只调用 `skopeo copy`，让 skopeo 自动读取凭据。
-
-**为什么 MVP 不重试。**
-加入重试（指数退避、`--retry-times`）会提升健壮性，但也会增加复杂度。MVP 保持脚本精简。需要时可以在后续迭代加入，当前结构支持扩展。
-
-**为什么 push 触发而不是定时。**
-公开仓库的 GitHub Actions 分钟数无限免费；定时运行会无谓消耗额度。只有修改了 `images.txt` 才需要拉取新镜像，这是同步的唯一信号。
-
-**为什么保持 `images.txt` 格式不变。**
-`namespace|source` 格式简单直观，改动会让现有用户无法升级，收益不明显。
-
-## 快速开始
-
-### 1. Fork 并配置
-
-Fork 本仓库，然后在 **Settings → Secrets and variables → Actions** 中添加必要密钥。
-
-### 2. 编辑 `images.txt`
-
-添加条目，格式为 `命名空间|源镜像`：
-
-```
-cn-infra|nginx                          # Docker Hub → registry/cn-infra/nginx
-cn-infra|quay.io/jetstack/cert-manager  # Quay.io   → registry/cn-infra/cert-manager
-cn-infra|gcr.io/k8s-minikube/kicbase    # GCR       → registry/cn-infra/kicbase
+```text
+my-images|docker.io/library/postgres:18-alpine
 ```
 
-`#` 开头为注释（整行或 `|` 之后的行内注释）。空行忽略。
-
-### 3. 推送到 `master`
+同步完成后，部署机器就能从自己的仓库拉取。以下示例使用北京地域的默认地址，实际操作时请替换为你的实例地址和命名空间。
 
 ```bash
-git add images.txt && git commit -m "Add images" && git push
+docker pull registry.cn-beijing.aliyuncs.com/my-images/postgres:18-alpine
 ```
 
-推送到 `master` 后，GitHub Actions 自动执行同步。
+**每次推送到 `master` 都会检查全部启用项**，包括只改文档的提交。摘要一致的镜像会跳过。同步只更新目标仓库，不会重启服务，也不会删除清单中已移除的镜像。
 
-### 4. 本地运行（可选）
+## 第一次同步
+
+### 1. 准备目标仓库
+
+在 [ACR 控制台](https://cr.console.aliyun.com/) 确认实例的公网地址，创建命名空间（示例为 `my-images`）。如果没有启用自动创建仓库，请先在该命名空间下创建 `postgres` 仓库。确认使用的账号有推送权限。
+
+在 GitHub 上 Fork 本项目。先检查 [sync.sh](sync.sh) 和 [sync.yml](.github/workflows/sync.yml)，再在你自己的仓库中配置凭据。
+
+### 2. 配置 GitHub Secrets
+
+进入 **Settings → Secrets and variables → Actions → New repository secret**，分别添加以下密钥。
+
+| 名称 | 必填 | 填写内容 |
+|---|---|---|
+| `ACR_USERNAME` | 是 | ACR 控制台「访问凭证」中的镜像仓库登录名 |
+| `ACR_PASSWORD` | 是 | ACR 个人版的镜像仓库固定密码 |
+| `DOCKERHUB_USERNAME` | 否 | Docker Hub 用户名，和下一项一起设置 |
+| `DOCKERHUB_TOKEN` | 否 | 有拉取权限的 Docker Hub 访问令牌 |
+
+> [!IMPORTANT]
+> ACR 个人版请使用[镜像仓库登录凭据](https://help.aliyun.com/zh/acr/user-guide/use-a-container-registry-personal-edition-instance-to-push-and-pull-images)。不要填入阿里云账号的 AccessKey ID 或 AccessKey Secret。不要把密码、令牌写进清单或提交到 Git。
+
+### 3. 设置地址和清单，一次提交
+
+1. 打开 [sync.yml](.github/workflows/sync.yml)，将 `jobs.sync.env.REGISTRY` 改为实例的公网主机名，省略 `https://` 和命名空间。默认值为 `registry.cn-beijing.aliyuncs.com`。脚本与工作流登录步骤都会使用这个值。
+2. 用上面的单行示例**替换** [images.txt](images.txt) 的内容，修改命名空间。仓库自带的其他启用项也会被同步，首次试跑建议只保留一行。
+3. 在 Fork 的 **Actions** 页面按提示启用工作流。将两个文件一起提交到 `master`，避免用旧清单触发同步。
+
+在本地克隆的 Fork 中，可以先离线预览，再推送：
 
 ```bash
-skopeo login registry.cn-beijing.aliyuncs.com -u <user> -p <password>
-bash sync.sh
+REGISTRY=registry.cn-beijing.aliyuncs.com bash sync.sh plan
+git add images.txt .github/workflows/sync.yml
+git commit -m "配置项目镜像同步"
+git push origin master
 ```
 
-## GitHub Secrets
+本地运行脚本不会读取工作流 YAML。若改过地址，请在预览命令中也替换 `REGISTRY`。
 
-| Secret | 必填 | 说明 |
+### 4. 检查结果
+
+在 **Actions → Sync Container Images to ACR** 打开本次运行，查看 **Summary**。以下是结果示例，实际摘要每个启用项占一行。
+
+| 结果 | 源镜像 | 目标镜像 |
 |---|---|---|
-| `ACR_USERNAME` | **是** | 阿里云 ACR 用户名（AccessKey ID） |
-| `ACR_PASSWORD` | **是** | 阿里云 ACR 密码（AccessKey Secret） |
-| `DOCKERHUB_USERNAME` | 否 | Docker Hub 用户名 |
-| `DOCKERHUB_TOKEN` | 否 | Docker Hub 访问令牌 |
+| 同步成功 | `docker.io/library/postgres:18-alpine` | `registry.cn-beijing.aliyuncs.com/my-images/postgres:18-alpine` |
 
-若同时设置了 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN`，workflow 会执行 `skopeo login docker.io`，以认证用户身份拉取（速率上限：200 次/6 小时）。否则匿名拉取（速率上限：100 次/6 小时/IP）。GHCR、GCR、Quay.io 始终匿名拉取。
+在部署机器上登录目标仓库，拉取镜像验证结果。私有仓库需要有拉取权限的账号。
 
-## `images.txt` 格式
-
-一行一个，用 `|` 分隔。命名空间和源镜像都必须非空：
-
-```
-<namespace>|<source_image>
+```bash
+docker login registry.cn-beijing.aliyuncs.com
+docker pull registry.cn-beijing.aliyuncs.com/my-images/postgres:18-alpine
 ```
 
-- `<namespace>`：非空字符串，对应目标仓库的子目录。ACR 个人版**硬上限 3 个命名空间**/实例。`bash sync.sh validate` 只报告命名空间数量，并不强制此限制——这是服务端限制，推送到第 4 个命名空间会在同步时失败。
-- `<source_image>`：Docker 引用格式，如 `nginx`、`apache/kafka`、`quay.io/jetstack/cert-manager`、`gcr.io/k8s-minikube/kicbase:v0.0.50`。目标镜像名取源镜像的 basename：`quay.io/jetstack/cert-manager` → `<registry>/<namespace>/cert-manager`。
+若失败数大于零，脚本会返回非零退出码。其他已成功复制的镜像会保留。修复凭据或网络问题后，可在 Actions 中重新运行原任务。如果修改了清单，请推送新提交。
 
-规则：
+## 清单如何映射到目标地址
 
-- `#` 开头为注释，`sync.sh` 会通过 `awk` 剥离行内注释。
-- 空行忽略。同步解析器会静默丢弃字段不足 2 个的行，但 `validate` 会把缺少 `|` 判为错误——在 CI 中格式错误的行会在同步前失败。
-- 管道符周围的空白自动去除。
-- 重复条目会被 `bash sync.sh validate` 拒绝（非零退出，workflow 失败）。
-- 目标冲突会被 `bash sync.sh validate` 拒绝：同命名空间下两个 basename 相同的源（如 `nginx` 和 `quay.io/foo/nginx`）会映射到同一目标、互相覆盖。
+每行写 `命名空间|源镜像`。目标地址由 `REGISTRY`、命名空间、源地址最后一段组成。源端的组织名和父路径不会保留。
 
-## 环境变量
+| 清单条目 | 目标路径（省略 REGISTRY） |
+|---|---|
+| <code>base&#124;alpine</code> | `base/alpine:latest` |
+| <code>infra&#124;docker.gitea.com/gitea:28.5.0</code> | `infra/gitea:28.5.0` |
+| <code>infra&#124;docker.io/gitea/runner:6.2.1</code> | `infra/runner:6.2.1` |
 
-| 变量 | 默认值 | 说明 |
-|---|---|---|
-| `REGISTRY` | `registry.cn-beijing.aliyuncs.com` | 目标仓库地址 |
-
-`REGISTRY` 默认为北京 ACR 地址。部署到其他区域前需要覆盖（如 `registry.cn-hangzhou.aliyuncs.com`）。
+- 空行和 `#` 后的内容会被忽略。分隔符两边允许空白，每个有效行只能有一个 `|`。
+- 至少启用一项。命名空间和源镜像都不能为空。支持按名称或标签同步，暂不接受 `@sha256:…` 引用。
+- 目标不能重复。例如 `base|alpine` 和 `base|docker.io/library/alpine:latest` 会写入同一标签。保留其中一项，或改用不同命名空间。
+- `18-alpine` 等浮动标签只在下一次运行时检查更新。当前工作流没有定时任务或手动触发入口。
 
 ## 本地运行
 
+在仓库根目录执行。离线命令使用 Bash、awk 和常见 Unix 工具，无需登录仓库。
+
+| 命令 | 行为 |
+|---|---|
+| `bash sync.sh validate` | 离线检查默认清单，出错时报告行号，通过时显示镜像数和命名空间数 |
+| `bash sync.sh validate other.txt` | 仅检查指定文件，不改变默认同步清单 |
+| `bash sync.sh plan` | 离线列出默认清单的源地址和目标地址 |
+| `bash sync.sh` 或 `bash sync.sh sync` | 校验默认清单，联网检查并复制镜像 |
+| `bash sync.sh help` | 显示帮助 |
+
+离线检查无法确认远端标签、访问权限、实例配额或哪些镜像会被跳过。实际同步需要 Skopeo 和 jq。以下示例适用于 Debian / Ubuntu：
+
 ```bash
-# 1. 安装 skopeo（必需）
-sudo apt-get install -y skopeo    # Debian/Ubuntu
-
-# 2. 认证到 ACR
-skopeo login registry.cn-beijing.aliyuncs.com -u <user> -p <password>
-
-# 3. （可选）认证到 Docker Hub 以使用认证拉取
-skopeo login docker.io -u <username> -p <token>
-
-# 4. 运行
+sudo apt-get update
+sudo apt-get install -y skopeo jq
+export REGISTRY=registry.cn-beijing.aliyuncs.com
+bash sync.sh plan
+skopeo login "$REGISTRY"
+# 按需登录源仓库
+# skopeo login docker.io
 bash sync.sh
-
-# 5. 或者仅校验（不联网）
-bash sync.sh validate
 ```
 
-## validate 子命令
+本地可以用 `GITHUB_STEP_SUMMARY=summary.md bash sync.sh` 将报告追加到文件。**这条命令会实际同步镜像。**
 
-`bash sync.sh validate [file]` 对 `images.txt`（或指定的其他清单文件）进行离线校验，**不联网、不调用 skopeo**。检查项：
+## 同步策略与故障排查
 
-- 缺少 `|` 分隔符
-- 命名空间或源镜像为空
-- 重复条目
-- 目标冲突（同命名空间 + 同源 basename）
+脚本先校验整份清单，再按顺序检查镜像。工作流还会在登录前执行 ShellCheck 和清单校验。Skopeo 对可重试的检查和复制错误最多重试两次。
 
-校验通过时会输出条目数和命名空间数。它**不**强制 ACR 的 3 命名空间上限——那是服务端限制，会在推送时失败。
+- **跳过（摘要一致）**：源和目标的顶层清单摘要相同。
+- **跳过（linux/amd64 一致）**：目标摘要与源索引中的 Linux amd64 子清单一致。这不保证目标包含其他平台。
+- **同步成功（仅 linux/amd64）**：脚本先用 `--all` 复制全部平台。仅当目标明确拒绝 `application/vnd.oci.empty.v1+json` 占位清单且源包含 Linux amd64 时，才回退到单架构复制。ARM64 部署请先检查目标架构。
+- **同一标签反复复制**：镜像仓库或 Skopeo 转换清单格式后，摘要可能不同。可用 `skopeo inspect --raw docker://完整镜像地址` 对比两端清单。
 
-工作流在 checkout / 安装依赖 / shellcheck 之后、任何登录或复制之前执行 `bash sync.sh validate`。任何校验错误都会在触碰镜像之前让工作流失败。`bash sync.sh help` 可查看用法。
-
-## GitHub Actions 免费额度
-
-公开仓库在标准 GitHub-hosted runner 上**分钟数无限免费**。缓存和 artifact 存储独立计费：
-
-| 项目 | 公开仓库（Free 计划） | 私有仓库（Free 计划） |
-|---|---|---|
-| 标准 runner 分钟数 | 无限（免费） | 2,000 / 月 |
-| Artifact 存储 | 500 MB（与 GitHub Packages 共享） | 500 MB |
-| Cache 存储 | 10 GB / 仓库 | 10 GB / 仓库 |
-| 单 job 超时 | 6 小时 | 6 小时 |
-| 单 workflow 超时 | 35 小时 | 35 小时 |
-
-来源：[GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions)
-
-本仓库不用 artifact 或 cache（skopeo 直接从源 registry 拉到 ACR），所以完全零成本。**保持仓库公开即可。**
-
-**重要**：如果仓库转为私有，2,000 分钟大约覆盖每天 10 次同步（假设每次 10 分钟）。高频使用请保持仓库公开。
-
-## 配额与限制
-
-### 阿里云 ACR 个人版
-
-默认目标（`registry.cn-beijing.aliyuncs.com`）是 **ACR 个人版**。官方 [规格说明](https://help.aliyun.com/zh/acr/product-overview/what-is-container-registry)：
-
-| 项目 | 数值 |
+| 现象 | 建议检查 |
 |---|---|
-| 命名空间 | 3（硬上限） |
-| 公开仓库 | 300 |
-| 并发构建 | 1 |
-| 拉取 QPS | **无保障** |
-| SLA | 无 |
-| VPC 访问控制 | 无 |
-| 版本不可变 | 无 |
-| 自动清理 | 无 |
-| 网络访问控制 / 审计 | 无 |
+| 推送后没有运行记录 | 确认推送到了 Fork 的 `master` 分支，并已启用 Actions |
+| `401` / `403` | 确认报错来自源端还是目标端。核对登录地址、凭据和仓库权限 |
+| Docker Hub 返回 `429` | 检查[使用限制](https://docs.docker.com/docker-hub/usage/)，配置成对的 Docker Hub 密钥 |
+| 源端读取失败 | 核对镜像路径、标签和可见性。工作流仅为 Docker Hub 提供可选的源端登录 |
+| 目标仓库不存在或推送被拒绝 | 核对命名空间、自动建仓设置、写权限和实例配额 |
 
-**官方警告**：ACR 个人版"无 SLA 承诺及 SLA 受损赔偿且有使用限制，请勿在生产业务中使用"。
-
-补充说明：**2024-09-04 起新创建**的实例不再支持 `aliyun-acr-credential-helper` 免密拉取组件，K8s 部署必须使用传统的 `imagePullSecret`。
-
-### Docker Hub 拉取速率限制
-
-Docker Hub [速率限制](https://docs.docker.com/docker-hub/download-rate-limit/) 按滚动 6 小时窗口执行：
-
-| 用户类型 | 拉取次数 / 6 小时 |
-|---|---|
-| 匿名（按 IPv4 地址 / IPv6 /64 子网） | 100 |
-| 个人（认证） | 200 |
-| 团队 / 专业 / 商业 | 无限 |
-
-配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` secrets 可将限额从 100 提升到 200。
-
-## 故障排查
-
-**Docker Hub 返回 `429 Too Many Requests`。**
-匿名速率限制已用尽。配置 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` secrets，或等 6 小时窗口重置后重试。
-
-**推送 ACR 时 `401 Unauthorized`。**
-`ACR_USERNAME` / `ACR_PASSWORD` 缺失、过期或无推送权限。确认 AccessKey 对目标命名空间有写权限。
-
-**源镜像 `image not found`。**
-源 tag 不存在或无法访问。先用浏览器确认引用格式。
-
-**复制多架构镜像时 `denied: unknown manifest class for application/vnd.oci.empty.v1+json`。**
-部分源镜像（如 `gitea/gitea`）的 manifest list 包含空的占位 manifest。ACR 个人版拒绝 `application/vnd.oci.empty.v1+json` 媒体类型。`sync.sh` 会先尝试 `skopeo copy -a`（完整多架构）；失败时**自动回退**到 `skopeo copy --override-arch amd64 --override-os linux`，在同一 tag 下生成单架构 amd64 镜像。影响：
-
-- 目标端丢失非 amd64 平台（没有 arm64）。如需保留指定平台，工作流的 `ubuntu-latest` runner 自带 skopeo ≥ 1.13，支持 `--multi-arch=linux/amd64,linux/arm64`。
-- 未变化的回退镜像同样会被跳过：顶层 digest 不一致时，脚本会用源端 amd64 子 manifest digest 与目标比对。若 skopeo 在复制时转换了 manifest 媒体类型，两次比对都不命中，则只重传 manifest（blob 去重，不浪费带宽）。
-
-**命名空间超限（推送失败，而非校验失败）。**
-ACR 个人版最多 3 个命名空间。`validate` 只报告数量；推送到第 4 个命名空间会在同步时失败。合并到更少的命名空间，或升级到 ACR 企业版。
-
-**重复条目（校验失败）。**
-`images.txt` 中有两行指向同一个 `namespace|source`。删除重复行。
-
-## 生产使用建议
-
-- **生产环境请使用 ACR 企业版，而非个人版。** 企业版提供 VPC 访问控制、SLA、安全扫描、审计日志和更高配额。本仓库默认 `REGISTRY` 指向个人版，使用企业版请覆盖。
-- **保持仓库公开。** 公开仓库的 GitHub Actions 分钟数无限免费；私有仓库每月 2,000 分钟封顶。
-- **重要镜像请使用 Docker Hub 认证拉取。** 匿名拉取 100 次/6 小时限制容易被同 IP 上其他用户的 CI 活动挤占。
-- **控制 `images.txt` 规模。** 每次 push 会重新同步清单里的每一条镜像。清单里几百个镜像意味着每次 push 拉几百个镜像。规模大时请拆分。
-- **关注 ACR 存储。** 个人版无自动清理，旧 tag 会随时间堆积。
+公开仓库中的清单、日志和摘要可能暴露镜像名称及仓库地址。使用前请查看 [GitHub Actions 使用条款](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features)与[计费说明](https://docs.github.com/en/billing/concepts/product-billing/github-actions)，并遵守源镜像的分发许可。
 
 ## 许可证
 
-MIT
+[MIT](LICENSE)
