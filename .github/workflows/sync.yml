@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y skopeo shellcheck
+          sudo apt-get install -y skopeo jq shellcheck
 
       - name: shellcheck
         run: shellcheck -x sync.sh
@@ -32,7 +32,10 @@ jobs:
         run: bash sync.sh validate
 
       - name: Login to ACR
-        run: skopeo login "$REGISTRY" -u "${{ secrets.ACR_USERNAME }}" -p "${{ secrets.ACR_PASSWORD }}"
+        env:
+          ACR_USERNAME: ${{ secrets.ACR_USERNAME }}
+          ACR_PASSWORD: ${{ secrets.ACR_PASSWORD }}
+        run: printf '%s' "$ACR_PASSWORD" | skopeo login "$REGISTRY" -u "$ACR_USERNAME" --password-stdin
 
       - name: Login to Docker Hub (if configured)
         env:
@@ -41,7 +44,7 @@ jobs:
         run: |
           if [ -n "${DOCKERHUB_USERNAME:-}" ] && [ -n "${DOCKERHUB_TOKEN:-}" ]; then
             echo "Authenticating to Docker Hub (raises pull rate limit from 100 to 200 per 6h)"
-            skopeo login docker.io -u "$DOCKERHUB_USERNAME" -p "$DOCKERHUB_TOKEN"
+            printf '%s' "$DOCKERHUB_TOKEN" | skopeo login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
           else
             echo "Docker Hub credentials not configured, pulling anonymously (rate limit 100 per 6h per IP)"
           fi
