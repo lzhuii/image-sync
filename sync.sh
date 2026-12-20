@@ -7,13 +7,19 @@ registry="${registry%/}"
 manifest="$(dirname "$0")/images.txt"
 
 usage() {
-	echo '用法：bash sync.sh [validate [file] | plan | help]'
+	echo '用法：bash sync.sh [validate [file] | plan | sync | help]'
 	echo '默认执行同步。validate 离线校验，plan 离线列出源和目标。'
 }
 
-# 先完整校验再开始同步，避免清单后半段的错误导致只更新了部分镜像。
 parse_manifest() {
-	awk -F'|' -v registry="$registry" '
+	# 避免把短主机名当成 Docker Hub 路径。
+	if [[ ! $registry =~ ^[a-zA-Z0-9.-]+(:[0-9]+)?$ || ( $registry != localhost && $registry != *[.:]* ) ]]; then
+		echo 'REGISTRY 请填写仓库域名或主机名加端口，省略协议和路径' >&2
+		return 1
+	fi
+
+	# 只检查清单结构和目标冲突，完整的镜像引用由 Skopeo 解析。
+	LC_ALL=C awk -F'|' -v registry="$registry" '
 	function fail(msg) {
 		printf "第 %d 行：%s\n", NR, msg > "/dev/stderr"
 		errors++
@@ -21,21 +27,17 @@ parse_manifest() {
 	{
 		sub(/#.*/, "")
 		if (/^[[:space:]]*$/) next
-		if (NF != 2) { fail("需要且仅允许一个 | 分隔符"); next }
-		gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1)
-		gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
-		if ($1 !~ /^[a-z0-9][a-z0-9._-]*$/) { fail("命名空间为空或不合法"); next }
-		if ($2 !~ /^[a-z0-9][a-zA-Z0-9._:\/-]*$/ || $2 ~ /[\/:]$/ || $2 ~ /\/\//) {
-			fail("需要镜像名称或带 tag 的镜像地址"); next
+		for (i = 1; i <= NF; i++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+		if (NF != 2 || $1 !~ /^[a-z0-9][a-z0-9._-]*$/ || $2 !~ /^[a-zA-Z0-9][a-zA-Z0-9._:\/-]*$/) {
+			fail("请按 命名空间|源镜像 填写，源镜像仅支持名称或标签"); next
 		}
 
 		name = $2
 		sub(/.*\//, "", name)
+		if (name == "" || name ~ /^:|:$/) { fail("镜像名或标签为空"); next }
 		if (name !~ /:/) name = name ":latest"
 		dest = registry "/" $1 "/" name
-		if (dest in seen) {
-			fail("目标重复 " dest "，首次出现于第 " seen[dest] " 行"); next
-		}
+		if (dest in seen) { fail("目标重复 " dest "，首次出现于第 " seen[dest] " 行"); next }
 		seen[dest] = NR
 		if (!($1 in ns)) { ns[$1] = 1; namespaces++ }
 		count++
@@ -48,20 +50,19 @@ parse_manifest() {
 	}' "$1"
 }
 
-case "${1:-sync}" in
+case "${1-sync}" in
 	help|-h|--help) usage; exit 0 ;;
 	validate)
-		if (( $# > 2 )); then usage >&2; exit 2; fi
+		(( $# <= 2 )) || { usage >&2; exit 2; }
 		parse_manifest "${2:-$manifest}" >/dev/null
 		exit 0 ;;
-	plan|sync)
-		if (( $# > 1 )); then usage >&2; exit 2; fi ;;
+	plan|sync) (( $# <= 1 )) || { usage >&2; exit 2; } ;;
 	*) usage >&2; exit 2 ;;
 esac
 
 plan=$(parse_manifest "$manifest")
 if [[ ${1:-} == plan ]]; then
-	printf '%s\n' "$plan" | sed 's/|/ → /'
+	printf '%s\n' "${plan//|/ → }"
 	exit 0
 fi
 
@@ -71,28 +72,27 @@ done
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 
-# --raw 保留原始字节，避免下载各平台的配置或枚举仓库中的全部 tag。
 inspect() {
 	skopeo inspect --retry-times 2 --raw "docker://$1" > "$tmp/$2" || return 1
 	skopeo manifest-digest "$tmp/$2"
 }
 
 sync_one() {
-	local src="$1" dest="$2" digest current="" amd64
+	local src="$1" dest="$2" digest current amd64
 	status="源端读取失败"
 	digest=$(inspect "$src" source) || return 1
-	if current=$(inspect "$dest" target 2>"$tmp/error"); then
-		if [[ $digest == "$current" ]]; then
-			status="跳过（摘要一致）"
-			return 0
-		fi
-	elif ! grep -Eqi 'manifest unknown|name unknown|MANIFEST_UNKNOWN|NAME_UNKNOWN|404 Not Found' "$tmp/error"; then
+	if ! current=$(inspect "$dest" target 2>"$tmp/error") &&
+		! grep -Eqi '(manifest|name)[ _]unknown' "$tmp/error"; then
 		cat "$tmp/error" >&2
 		status="目标端读取失败"
 		return 1
 	fi
+	if [[ $digest == "$current" ]]; then
+		status="跳过（摘要一致）"
+		return 0
+	fi
 
-	# inspect 的 .Digest 始终指向顶层，必须从索引读取回退平台的摘要。
+	# 之前回退过的目标只包含 amd64 子清单。
 	status="源清单解析失败"
 	amd64=$(jq -r 'first(.manifests[]? | select(.platform.os == "linux" and .platform.architecture == "amd64") | .digest) // empty' "$tmp/source") || return 1
 	if [[ -n $amd64 && $amd64 == "$current" ]]; then
@@ -100,19 +100,17 @@ sync_one() {
 		return 0
 	fi
 
+	status="复制失败"
 	if skopeo copy --retry-times 2 --all "docker://$src" "docker://$dest" 2>"$tmp/error"; then
 		status="同步成功"
 		return 0
 	fi
 	cat "$tmp/error" >&2
-	status="复制失败"
-	# 只处理 ACR 不支持 OCI 占位清单的情况，网络或权限错误不能触发降级。
-	if [[ -n $amd64 ]] && grep -Fqi 'unknown manifest class for application/vnd.oci.empty.v1+json' "$tmp/error"; then
-		skopeo --override-os linux --override-arch amd64 copy --retry-times 2 "docker://$src" "docker://$dest" || return 1
-		status="同步成功（仅 linux/amd64）"
-		return 0
-	fi
-	return 1
+	# 仅对 ACR 不支持的 OCI 构建证明回退，其他错误直接报告失败。
+	[[ -n $amd64 ]] || return 1
+	grep -Fqi 'unknown manifest class for application/vnd.oci.empty.v1+json' "$tmp/error" || return 1
+	skopeo --override-os linux --override-arch amd64 copy --retry-times 2 "docker://$src" "docker://$dest" || return 1
+	status="同步成功（仅 linux/amd64）"
 }
 
 summary=${GITHUB_STEP_SUMMARY:-/dev/null}
@@ -123,7 +121,7 @@ while IFS='|' read -r source target; do
 	if ! sync_one "$source" "$target"; then
 		failed=$((failed + 1))
 	fi
-	echo "$status：$source → $target"
+	echo "${status}：$source → $target"
 	printf '| %s | %s | %s |\n' "$status" "$source" "$target" >> "$summary"
 done <<< "$plan"
 printf '\n同步失败数：%d\n' "$failed" | tee -a "$summary"

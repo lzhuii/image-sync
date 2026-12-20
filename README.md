@@ -55,7 +55,7 @@ git commit -m "Configure project image sync"
 git push origin master
 ```
 
-The local script does not read the workflow YAML. If you changed the endpoint, also change `REGISTRY` in the preview command.
+The local script does not read the workflow YAML. If you changed the endpoint, also change `REGISTRY` in the preview command. Use a fully qualified domain name, an IPv4 address or `localhost`. Other single-label hosts need a port (e.g. `mirror:5000`) to avoid being interpreted as Docker Hub paths.
 
 ### 4. Verify the result
 
@@ -85,7 +85,7 @@ Write one `namespace|source` entry per line. The destination combines `REGISTRY`
 | <code>infra&#124;docker.io/gitea/runner:6.2.1</code> | `infra/runner:6.2.1` |
 
 - Blank lines and text after `#` are ignored. Each active line must contain exactly one `|`. Spaces around it are optional.
-- Enable at least one entry. Both fields are required. Use image names or tags. The parser does not accept `@sha256:…` references.
+- Enable at least one entry. Both fields are required. Sources may include a port and a tag, as in `mirror.example.com:5000/team/app:RC1`. The parser does not accept `@sha256:…` references.
 - Each destination must be unique. For example, `base|alpine` and `base|docker.io/library/alpine:latest` resolve to the same tag. Keep one entry or use different namespaces.
 - Floating tags such as `18-alpine` are checked on the next run. The current workflow has no schedule or manual dispatch trigger.
 
@@ -101,7 +101,7 @@ Run these commands from the repository root. Offline commands use Bash, awk and 
 | `bash sync.sh` or `bash sync.sh sync` | Validate the default list, contact the registries and copy images |
 | `bash sync.sh help` | Show usage |
 
-Offline checks cannot confirm remote tags, permissions, quotas or which images will be skipped. A live sync requires Skopeo and jq. On Debian or Ubuntu:
+Offline checks cover the basic list format and destination conflicts. During sync, Skopeo parses each full image reference and contacts the registries. An invalid reference or missing source tag fails that entry and the script continues with the others. A live sync requires Skopeo and jq. On Debian or Ubuntu:
 
 ```bash
 sudo apt-get update
@@ -122,7 +122,7 @@ The script validates the entire list before checking images in order. The workfl
 
 - **跳过（摘要一致）** — The top-level manifest digests match.
 - **跳过（linux/amd64 一致）** — The destination digest matches the Linux amd64 child manifest in the source index. Other platforms may be missing at the destination.
-- **同步成功（仅 linux/amd64）** — Skopeo first tries to copy all platforms with `--all`. It falls back to Linux amd64 only if the destination specifically rejects an `application/vnd.oci.empty.v1+json` placeholder and the source contains Linux amd64. Check the destination platforms before deploying on ARM64.
+- **同步成功（仅 linux/amd64）** — Skopeo first tries to copy all platforms with `--all`. It falls back to Linux amd64 only if the copy error contains `unknown manifest class for application/vnd.oci.empty.v1+json` and the source contains Linux amd64. Check the destination platforms before deploying on ARM64.
 - **Repeated copies of the same tag** — Registry or Skopeo format conversions can change manifest digests. Compare the manifests using `skopeo inspect --raw docker://FULL_IMAGE_REFERENCE` on each side.
 
 | Symptom | What to check |
@@ -131,6 +131,7 @@ The script validates the entire list before checking images in order. The workfl
 | `401` / `403` | Identify which registry refused the request. Check the endpoint, credentials and repository permissions |
 | Docker Hub returns `429` | Check [usage limits](https://docs.docker.com/docker-hub/usage/) and set both Docker Hub secrets |
 | 源端读取失败 (source read failed) | Check the image path, tag and visibility. The workflow only provides optional source login for Docker Hub |
+| 目标端读取失败 (destination read failed) | The script attempts a first copy only when the registry reports a missing manifest or repository. A generic `404` may come from the authentication service. Check the endpoint |
 | Destination missing or push denied | Check the namespace, automatic repository creation, write permission and instance quotas |
 
 Public image lists, logs and summaries can expose image names and registry addresses. Review [GitHub Actions terms](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features) and [billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions). Check that the source image license allows redistribution.

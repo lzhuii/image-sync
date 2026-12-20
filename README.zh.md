@@ -55,7 +55,7 @@ git commit -m "配置项目镜像同步"
 git push origin master
 ```
 
-本地运行脚本不会读取工作流 YAML。若改过地址，请在预览命令中也替换 `REGISTRY`。
+本地脚本不会读取工作流 YAML。若改过地址，请在预览命令中也替换 `REGISTRY`。使用完整域名、IPv4 地址或 `localhost`。其他单段主机名需带端口（如 `mirror:5000`），以免被当作 Docker Hub 路径。
 
 ### 4. 检查结果
 
@@ -85,7 +85,7 @@ docker pull registry.cn-beijing.aliyuncs.com/my-images/postgres:18-alpine
 | <code>infra&#124;docker.io/gitea/runner:6.2.1</code> | `infra/runner:6.2.1` |
 
 - 空行和 `#` 后的内容会被忽略。分隔符两边允许空白，每个有效行只能有一个 `|`。
-- 至少启用一项。命名空间和源镜像都不能为空。支持按名称或标签同步，暂不接受 `@sha256:…` 引用。
+- 至少启用一项，两个字段都要填写。源地址可以带端口和标签，如 `mirror.example.com:5000/team/app:RC1`。暂不接受 `@sha256:…` 引用。
 - 目标不能重复。例如 `base|alpine` 和 `base|docker.io/library/alpine:latest` 会写入同一标签。保留其中一项，或改用不同命名空间。
 - `18-alpine` 等浮动标签只在下一次运行时检查更新。当前工作流没有定时任务或手动触发入口。
 
@@ -101,7 +101,7 @@ docker pull registry.cn-beijing.aliyuncs.com/my-images/postgres:18-alpine
 | `bash sync.sh` 或 `bash sync.sh sync` | 校验默认清单，联网检查并复制镜像 |
 | `bash sync.sh help` | 显示帮助 |
 
-离线检查无法确认远端标签、访问权限、实例配额或哪些镜像会被跳过。实际同步需要 Skopeo 和 jq。以下示例适用于 Debian / Ubuntu：
+离线检查只核对清单的基本格式和目标冲突。同步时，Skopeo 逐项解析完整镜像地址并访问仓库。地址或标签有误时，该项会失败，其余项继续。实际同步需要 Skopeo 和 jq。以下示例适用于 Debian / Ubuntu：
 
 ```bash
 sudo apt-get update
@@ -122,7 +122,7 @@ bash sync.sh
 
 - **跳过（摘要一致）**：源和目标的顶层清单摘要相同。
 - **跳过（linux/amd64 一致）**：目标摘要与源索引中的 Linux amd64 子清单一致。这不保证目标包含其他平台。
-- **同步成功（仅 linux/amd64）**：脚本先用 `--all` 复制全部平台。仅当目标明确拒绝 `application/vnd.oci.empty.v1+json` 占位清单且源包含 Linux amd64 时，才回退到单架构复制。ARM64 部署请先检查目标架构。
+- **同步成功（仅 linux/amd64）**：脚本先用 `--all` 复制全部平台。仅当复制报错包含 `unknown manifest class for application/vnd.oci.empty.v1+json` 且源包含 Linux amd64 时，才回退到单架构复制。ARM64 部署请先检查目标架构。
 - **同一标签反复复制**：镜像仓库或 Skopeo 转换清单格式后，摘要可能不同。可用 `skopeo inspect --raw docker://完整镜像地址` 对比两端清单。
 
 | 现象 | 建议检查 |
@@ -131,6 +131,7 @@ bash sync.sh
 | `401` / `403` | 确认报错来自源端还是目标端。核对登录地址、凭据和仓库权限 |
 | Docker Hub 返回 `429` | 检查[使用限制](https://docs.docker.com/docker-hub/usage/)，配置成对的 Docker Hub 密钥 |
 | 源端读取失败 | 核对镜像路径、标签和可见性。工作流仅为 Docker Hub 提供可选的源端登录 |
+| 目标端读取失败 | 只有明确报告清单或仓库不存在时才尝试首次复制。单独的 `404` 也可能来自认证服务，请核对访问地址 |
 | 目标仓库不存在或推送被拒绝 | 核对命名空间、自动建仓设置、写权限和实例配额 |
 
 公开仓库中的清单、日志和摘要可能暴露镜像名称及仓库地址。使用前请查看 [GitHub Actions 使用条款](https://docs.github.com/en/site-policy/github-terms/github-terms-for-additional-products-and-features)与[计费说明](https://docs.github.com/en/billing/concepts/product-billing/github-actions)，并遵守源镜像的分发许可。

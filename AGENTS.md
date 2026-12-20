@@ -1,65 +1,40 @@
-# AGENTS.md
+# image-sync 维护指南
 
-Repo purpose: one-shot tool that mirrors container images from Docker Hub / GCR / GHCR / Quay.io into Aliyun ACR via GitHub Actions. No app code — just `sync.sh`, `images.txt`, and `.github/workflows/sync.yml`.
+本仓库用 [sync.sh](sync.sh) 将 [images.txt](images.txt) 中启用的镜像同步到阿里云 ACR。可在本地执行，也可通过 [GitHub Actions](.github/workflows/sync.yml) 执行。用户操作步骤见 [中文 README](README.zh.md)。行为变更时同步更新 [英文 README](README.md) 和中文 README。
 
-## Toolchain
+## 修改与验证
 
-- Only dependency is `skopeo` (installed by the workflow; locally you must install + `skopeo login` before running).
-- No build, test, formatter, codegen. Don't look for them — they don't exist.
-- `shellcheck` runs on every push as a step inside `.github/workflows/sync.yml` (installed together with skopeo). Run it locally before pushing if you have it installed.
-- Do not add a package manager, CI matrix, or new toolchain.
-
-## Triggers
-
-- Only push to `master` (`.github/workflows/sync.yml`). No schedule, no manual dispatch.
-- `concurrency.group: sync-images` prevents overlapping runs, but `cancel-in-progress` is NOT set — later pushes wait for the current one to finish rather than cancelling it.
-- Secrets `ACR_USERNAME` / `ACR_PASSWORD` must exist in repo Settings. `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` are optional; if both are set, workflow runs `skopeo login docker.io` and pulls as authenticated user (200/6h). Otherwise anonymous (100/6h per IP).
-
-## `sync.sh` subcommands
+- 在仓库根目录操作。保留单个 Bash 脚本和单次 awk 解析，不引入包管理器、测试框架、CI 矩阵或其他工具链。
+- 离线命令只需 Bash、awk 和常用 Unix 工具。修改脚本后检查语法、清单与目标映射，有 ShellCheck 时在推送前运行。
+- 兼容 macOS Bash 3.2。变量后紧接中文或全角标点时使用花括号，例如 `${dest}（`，避免 `set -u` 下变量名解析错误。
+- 提交信息和清单注释用中文。沿用直接推送到 `master` 的流程，每次推送都会触发实际同步。
 
 ```bash
-bash sync.sh              # run the sync (digest comparison + copy)
-bash sync.sh validate     # offline manifest check, no network, no skopeo
-bash sync.sh validate foo.txt  # validate an alternate manifest file
-bash sync.sh help         # usage (also -h / --help); unknown args exit 2
+bash -n sync.sh
+bash sync.sh validate
+bash sync.sh plan
+shellcheck -x sync.sh
 ```
 
-- `validate` runs in the workflow after checkout / install / shellcheck and **before any login or copy**. It rejects: missing `|` delimiter, empty namespace or source, duplicate entries, and destination collisions (two sources whose basename maps to the same `<namespace>/<name>`, e.g. `ns|nginx` + `ns|quay.io/foo/nginx`). Optional file argument defaults to `images.txt`.
-- `validate` reports the namespace count but does **NOT** enforce ACR personal edition's 3-namespace limit — a 4th namespace passes validate and fails at push time. (Older READMEs claimed otherwise; that was wrong.)
-- `validate` uses a single `awk` pass over `images.txt`. The sync path reads the same file with `awk` to filter comments/whitespace, then iterates sequentially in bash (no `xargs`, no parallelism).
-- The sync loop does NOT stop on a failed image: it counts failures, syncs the rest, prints a failure summary to stderr, and exits 1 at the end. Partial success is normal.
+## 清单与映射
 
-## `images.txt` format (easy to get wrong)
-
-- One entry per line, delimiter is a **pipe**: `<namespace>|<source_image>` (e.g. `cn-infra|quay.io/jetstack/cert-manager`). Every entry needs a namespace — a blank one is silently dropped by the awk filter in `sync.sh`.
-- `#` starts a comment (both whole-line and inline after `|`, stripped by `sync.sh`); blank lines are ignored. The sync path silently drops lines with `< 2` fields, but `validate` flags a missing `|` as an error — so in CI a malformed line fails before sync.
-- Whitespace around the pipe is trimmed automatically — no need to strip it in the file.
-- Missing entries are silently not synced; typos in the source image produce a workflow failure with the skopeo error, not a validate warning.
-
-## Running locally
+- 保留 `cn-base`、`cn-infra`、`lzhui` 等分组标题。注释或取消注释对应行来停用或启用镜像。停用不会删除目标仓库已有的镜像。
+- 每行写 `命名空间|源镜像`。先去掉 `#` 起的注释，忽略空行，再校验分隔符和两侧字段。清单至少启用一项。
+- `validate [file]`、`plan` 和 `sync` 共用解析器。仅 `validate` 可指定其他文件。离线检查清单基本格式和目标冲突，报告镜像数和命名空间数。完整镜像引用由 Skopeo 在同步时解析。
+- 目标为 `REGISTRY/命名空间/镜像名:标签`。移除源地址的仓库主机和父路径，省略标签时补 `:latest`。校验按完整目标地址检测冲突，保留同名镜像的不同标签。整份清单通过后才开始同步。
+- 修改解析器时至少验证带端口的源地址、行尾注释和默认标签冲突。下例第二条应返回 1 并报告两行的位置。
 
 ```bash
-skopeo login registry.cn-beijing.aliyuncs.com -u <user> -p <password>
-bash sync.sh
+printf '%s\n' 'infra | mirror.example.com:5000/team/app:RC1 # 示例' | bash sync.sh validate -
+printf '%s\n' 'base|alpine' 'base|docker.io/library/alpine:latest' | bash sync.sh validate -
 ```
 
-- Env vars: `REGISTRY` (default `registry.cn-beijing.aliyuncs.com`, Beijing region — override before pushing elsewhere).
-- `skopeo copy -a` is used to preserve multi-arch manifests. ACR personal edition rejects `application/vnd.oci.empty.v1+json` empty manifest entries that some upstream manifest lists include (e.g. `gitea/gitea`). For those, `sync.sh` falls back to `skopeo copy --override-arch amd64 --override-os linux`, producing a single-arch image on the destination at the same tag.
-- `sync.sh` uses two-stage digest comparison: first source digest vs destination digest; if they differ, it also compares the source's **amd64 sub-manifest digest** (`skopeo inspect --override-arch amd64 --override-os linux`) against the destination, so images previously synced via the amd64 fallback are skipped too. There is no `--force` flag — altering the source digest is the only way to re-push.
-- **Remaining caveat**: if skopeo converts the manifest media type during copy (source OCI → destination Docker v2s2 or similar), the destination digest differs from both source digests and the image is re-copied every run. Skopeo dedupes unchanged blobs, so only the manifest is re-uploaded.
-- When `GITHUB_STEP_SUMMARY` is set (GitHub Actions), `sync.sh` appends a Markdown result table (per-image ✓/○/✗ + source/dest) and a failure count to the run summary page. Locally the variable is unset and this is a no-op.
+## 同步与工作流
 
-## Conventions
-
-- **Bash 3.2 gotcha (macOS local runs)**: a variable immediately followed by a full-width CJK character (e.g. `$dest（`) is misparsed by bash 3.2 under `C.UTF-8` — the multibyte byte gets glued into the variable name and `set -u` aborts. Always brace such variables: `${dest}（`. CI's bash 5 is unaffected, but local macOS runs are not.
-- Enabling/disabling an image is done by commenting/uncommenting its line in `images.txt` (most entries are parked as comments); only active lines sync. Keep the section headers (`## cn-base`, `### cn-infra`, `### lzhui`) intact.
-- Commit messages and docs are in Chinese; keep that style when editing `images.txt` comments. The README is split into `README.md` (English) and `README.zh.md` (Chinese) — both must be kept in sync when behavior changes.
-- Push to `master` directly; there is no branch-protection / PR-flow expectation.
-- Don't add `.env` files or example env files — the repo is expected to stay public, and any config sample risks leaking credentials patterns.
-
-## What's intentionally NOT here
-
-- No retries / backoff (MVP scope).
-- No `--force` / forced resync flag.
-- No schedule or cron trigger.
-- No auth for GHCR / GCR / Quay.io sources — only Docker Hub is authenticated when configured.
+- 工作流只监听 `master` 推送，不添加定时或手动触发。保留并发组 `sync-images`，不取消正在运行的同步。ShellCheck 和清单校验在登录前执行。
+- `REGISTRY` 默认使用北京公网地址 `registry.cn-beijing.aliyuncs.com`。本地预览和同步需自行传入改过的地址。工作流的登录步骤和脚本使用同一个值。
+- ACR 登录使用 `ACR_USERNAME` 和 `ACR_PASSWORD`。仅在 `DOCKERHUB_USERNAME` 和 `DOCKERHUB_TOKEN` 同时存在时登录 Docker Hub。其他源默认匿名访问。不要添加 `.env` 或示例凭据文件。
+- 实际同步需要 Skopeo 和 jq。本地先执行 `skopeo login "$REGISTRY"`（先设置该变量），再运行 `bash sync.sh` 或 `bash sync.sh sync`。检查和复制使用 `--retry-times 2`，不额外实现重试或强制同步。
+- 对 `inspect --raw` 的原始清单使用 `manifest-digest`。先比较两端顶层摘要，再用 jq 从源索引提取 Linux amd64 子清单摘要与目标比较。格式转换可能导致反复复制。
+- 目标返回 `MANIFEST_UNKNOWN` 或 `NAME_UNKNOWN` 时按首次同步处理，单独的 HTTP 404 不足以确定目标缺失。优先 `copy --all`，只有源含 Linux amd64 且遇到指定的 OCI 构建证明兼容错误才回退到该平台。
+- 逐项串行处理，单项失败后继续。设置 `GITHUB_STEP_SUMMARY` 时追加逐项结果表和失败数。任一镜像失败时最终退出码为 1，未知命令返回 2。
